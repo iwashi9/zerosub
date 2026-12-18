@@ -4545,15 +4545,20 @@ export class Service {
    * (`current` none, see `onFolderLogin`) runs on no account, so it moves onto one as soon as it can.
    */
   private movesUnattended(state: StoredState, agent: AgentInfo, family: Family, current: string | undefined, target: string, now: number): boolean {
-    if (current === undefined) return true;
     state = this.agentState(state, agent.id);
+    const to = findAccount(state, target);
+    const model = this.agentModels.get(agent.id);
+    if (current === undefined) {
+      const usage = to ? this.usage.get(to.id) : undefined;
+      return Boolean(to && (isUsable(to, now, model, usage) || keepsPastLimit(to, state.bindings[agent.id], now, model, usage)));
+    }
     const reason = this.driftReason(state, agent.id, current, target, now);
     const stranded = !this.adapters[family].portable && agent.hasHistory;
     // A throttled paid stand-in (Bedrock) is no reason to move: the target can only be an account
     // that is out too, so the agent would just be reopened where it can't work.
     const from = findAccount(state, current);
-    const to = findAccount(state, target);
-    if (from && isPaidStandIn(from, this.prefs.paidApiFallback) && isLimited(from, now) && (!to || !isUsable(to, now, this.agentModels.get(agent.id), this.usage.get(to.id)))) return false;
+    if (to?.disabled && !stranded) return false;
+    if (from && isPaidStandIn(from, this.prefs.paidApiFallback) && isLimited(from, now) && (!to || !isUsable(to, now, model, this.usage.get(to.id)))) return false;
     return stranded || (reason !== "manual" && reason !== "default");
   }
 

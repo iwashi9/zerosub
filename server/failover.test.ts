@@ -4785,6 +4785,16 @@ describe("aligning agents with their accounts", () => {
     const state = await store.read();
     expect(state.sessions[AGENT]?.accountId).toBe(MAIN);
     expect(state.bindings[AGENT]?.accountId).toBe(HELLO);
+
+    // If every enabled stand-in then hits its limit too, alignment leaves the agent on marketing
+    // instead of moving it back onto the disabled account.
+    await store.update(full(MAIN));
+    reopened.length = 0;
+    expect((await service.alignSessions(paseo as never)).reopened).toEqual([]);
+    expect(reopened).toEqual([]);
+    const exhausted = await store.read();
+    expect(exhausted.sessions[AGENT]?.accountId).toBe(MAIN);
+    expect(exhausted.bindings[AGENT]?.accountId).toBe(HELLO);
   });
 
   it("reopens a closed agent on the roomiest stand-in, not on the CLI login it no longer runs on", async () => {

@@ -361,6 +361,69 @@ export function mostAvailable(
   return candidates[0];
 }
 
+function activeModelLimitUntil(account: StoredAccount, now: number, model?: string | null): number {
+  let until = 0;
+  for (const [scope, limit] of Object.entries(account.modelLimits ?? {})) {
+    const modelUntil = Date.parse(limit.until);
+    if (Number.isFinite(modelUntil) && modelUntil > now && scopeCoversModel(scope, model)) {
+      until = Math.max(until, modelUntil);
+    }
+  }
+  return until;
+}
+
+/**
+ * Fallback when a disabled account has to be skipped (`chooseAccount`) and every enabled stand-in
+ * in the family is at its limit, so `mostAvailable` returned nothing. Picks an enabled signed-in
+ * subscription stand-in (or, with `paidFallback`, a paid stand-in) that is under its quota
+ * ceilings — never a disabled account and never an unchosen API account. Ranks by priority,
+ * soonest time the requested model can run again, default, CLI login, oldest.
+ */
+function enabledFallback(
+  state: StoredState,
+  family: Family,
+  usageOf: (accountId: string) => Usage | null | undefined,
+  now: number,
+  exclude: ReadonlySet<string>,
+  paidFallback: boolean,
+  model?: string | null,
+): StoredAccount | undefined {
+  const preferred = defaultAccount(state, family)?.id;
+  const open = accountsOf(state, family).filter(
+    (account) =>
+      !exclude.has(account.id) &&
+      account.signedIn &&
+      !account.disabled &&
+      !quotaCeilingHit(account, usageOf(account.id), now, model ?? null),
+  );
+  const subscriptions = open.filter((account) => account.family !== "pi" && account.auth !== "api" && !onCodexApiKey(account));
+  const candidates =
+    subscriptions.length > 0 || !paidFallback
+      ? subscriptions
+      : open.filter((account) => isPaidStandIn(account, paidFallback));
+  const usableAt = (account: StoredAccount) => {
+    let until = activeModelLimitUntil(account, now, model);
+    if (account.limitedUntil) {
+      const accountUntil = Date.parse(account.limitedUntil);
+      if (Number.isFinite(accountUntil) && accountUntil > now) until = Math.max(until, accountUntil);
+    }
+    return until > now ? until : Number.POSITIVE_INFINITY;
+  };
+  candidates.sort((a, b) => {
+    const priority = (a.priority ?? UNRANKED) - (b.priority ?? UNRANKED);
+    if (priority !== 0) return priority;
+    const ra = usableAt(a);
+    const rb = usableAt(b);
+    if (ra !== rb) return ra < rb ? -1 : 1;
+    return (
+      ((a.id === preferred ? 0 : 1) - (b.id === preferred ? 0 : 1)) ||
+      ((a.kind === "main" ? 0 : 1) - (b.kind === "main" ? 0 : 1)) ||
+      ((Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0))
+    );
+  });
+  return candidates[0];
+}
+
 /**
  * A subscription account at a usage-window limit (5-hour or weekly) whose latest reading shows a
  * banked reset it can spend right now. With `autoRedeem` on, a new agent opens on it rather than on
@@ -617,6 +680,22 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
       const banked = withBankedReset(state, input.family, input.usageOf, input.now);
       if (banked) alternative = banked.id === account.id ? undefined : banked;
     }
+    // Never fall back onto a disabled account while an enabled stand-in exists, even when every
+    // enabled stand-in is currently at its limit.
+    if (!alternative && account.disabled) {
+      const stayingAllowed =
+        staying &&
+        staying.family === input.family &&
+        staying.id !== account.id &&
+        staying.signedIn &&
+        !staying.disabled &&
+        !quotaCeilingHit(staying, input.usageOf(staying.id), input.now, input.model ?? null) &&
+        ((staying.family !== "pi" && staying.auth !== "api" && !onCodexApiKey(staying)) ||
+          (input.paidFallback && isPaidStandIn(staying, input.paidFallback)));
+      alternative = stayingAllowed
+        ? staying
+        : enabledFallback(state, input.family, input.usageOf, input.now, new Set([account.id]), input.paidFallback ?? false, input.model);
+    }
     if (alternative) {
       skipped = { account, why };
       account = alternative;
@@ -626,7 +705,7 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
       bind =
         !input.portable
           ? { accountId: alternative.id, source: "thread", at }
-          : why === "disabled" || standIn(alternative)
+          : why === "disabled" || skipped.account.disabled || standIn(alternative)
             ? null
             : { accountId: alternative.id, source: "auto", at };
     }

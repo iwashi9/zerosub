@@ -683,6 +683,68 @@ describe("disabled accounts", () => {
       "claude-main",
     );
   });
+
+  it("never falls back onto a disabled account when every enabled account is at its limit", () => {
+    const limitedMain = account({ id: "claude-main", kind: "main", home: null, limitedUntil: "2026-09-23T20:00:00Z", limitKind: "window" });
+    const limitedPersonal = account({ id: "claude-personal", limitedUntil: "2026-09-23T13:00:00Z", limitKind: "window" });
+    const disabled = account({ id: "claude-work", ...off });
+    const api = account({ id: "claude-api", auth: "api" });
+    const bindings = { "agent-1": { accountId: "claude-work", source: "auto" as const, at: "2026-09-23T00:00:00Z" } };
+    const state = stateWith([limitedMain, limitedPersonal, disabled, api], { bindings });
+
+    // Stays on the limited enabled stand-in it is already running on rather than moving onto the disabled account.
+    const staying = chooseAccount(state, { ...base, reason: "refresh", usageOf: () => null, current: "claude-main" });
+    expect(staying?.account.id).toBe("claude-main");
+    expect(staying?.skipped?.why).toBe("disabled");
+    expect(staying?.bind).toBeNull();
+
+    // Without a valid current stand-in (resuming, or currently on the disabled or an API account),
+    // picks the enabled subscription whose limit resets soonest — never the disabled or unchosen API account.
+    for (const current of [undefined, "claude-work", "claude-api"]) {
+      const decision = chooseAccount(state, { ...base, reason: "resume", usageOf: () => null, current });
+      expect(decision?.account.id).toBe("claude-personal");
+      expect(decision?.skipped?.why).toBe("disabled");
+      expect(decision?.bind).toBeNull();
+    }
+
+    // Same when the disabled account is also signed out.
+    const signedOutDisabled = stateWith([limitedMain, limitedPersonal, { ...disabled, signedIn: false }], { bindings });
+    const decision = chooseAccount(signedOutDisabled, { ...base, reason: "resume", usageOf: () => null });
+    expect(decision?.account.id).toBe("claude-personal");
+    expect(decision?.bind).toBeNull();
+  });
+
+  it("enforces quota ceilings and ranks model limits in disabled-account fallback", () => {
+    const disabled = account({ id: "claude-work", ...off });
+    const bindings = { "agent-1": { accountId: "claude-work", source: "auto" as const, at: "2026-09-23T00:00:00Z" } };
+
+    // Quota ceilings still apply — both for the current stand-in and for enabledFallback candidates.
+    const cappedMain = account({ id: "claude-main", kind: "main", home: null, quotaCeilings: { five_hour: 60 } });
+    const limitedPersonal = account({ id: "claude-personal", limitedUntil: "2026-09-23T20:00:00Z", limitKind: "window" });
+    const cappedReading = usage(60);
+    cappedReading.windows[0]!.resetsAt = "2026-09-23T13:00:00Z";
+    const cappedState = stateWith([cappedMain, limitedPersonal, disabled], { bindings });
+    for (const current of ["claude-main", undefined]) {
+      const decision = chooseAccount(cappedState, {
+        ...base,
+        reason: "refresh",
+        current,
+        usageOf: (id) => (id === "claude-main" ? cappedReading : null),
+      });
+      expect(decision?.account.id).toBe("claude-personal");
+      expect(decision?.skipped?.why).toBe("disabled");
+    }
+
+    // Model limits count when ranking which account can run the requested model soonest.
+    const limitedTomorrow = account({ id: "claude-main", kind: "main", home: null, limitedUntil: "2026-09-24T12:00:00Z", limitKind: "window" });
+    const opusLimitedSoon = account({
+      id: "claude-personal",
+      modelLimits: { opus: { until: "2026-09-23T12:15:00Z", at: "2026-09-23T11:00:00Z", source: "turn" } },
+    });
+    const modelState = stateWith([limitedTomorrow, opusLimitedSoon, disabled], { bindings });
+    const byModel = chooseAccount(modelState, { ...base, reason: "resume", model: "claude-opus-4-6", usageOf: () => null });
+    expect(byModel?.account.id).toBe("claude-personal");
+  });
 });
 
 describe("threads ZeroSub never routed (Codex)", () => {
